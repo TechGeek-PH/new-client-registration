@@ -276,6 +276,17 @@
           <div id="termsError" class="terms-error" role="alert" aria-live="polite"></div>
         </div>
       </div>
+      <div class="terms-card" id="referralBlock">
+        <h2>Referred by <span style="font-size:12px;font-weight:500;color:#8194aa">(Optional)</span></h2>
+        <div class="terms-name">
+          <label for="referralSelect">Who referred you to TechGeekPH?</label>
+          <select class="text-input" id="referralSelect" aria-describedby="referralHelp" style="width:100%;color-scheme:dark">
+            <option value="">None / Not referred</option>
+          </select>
+          <small id="referralHelp" role="status">Select a staff member only if they referred you. You may leave this blank.</small>
+          <button id="retryReferralOptions" type="button" class="manual-toggle" hidden>Retry loading staff names</button>
+        </div>
+      </div>
       <div id="submitStatus" class="status" role="alert" aria-live="assertive" aria-atomic="true"></div>
       <button id="submitBtn" class="submit-btn" type="button">CONFIRM &amp; SUBMIT INSTALLATION REQUEST</button>
       <p class="submit-note">Tap Submit once. Automatic GPS will be requested only in GPS mode; manual mode requires a reviewed and confirmed map pin.</p>
@@ -289,6 +300,9 @@
       <p class="lead" id="bizPermitSuccess" hidden>Your Business Permit has been securely received and is pending staff verification.</p>
       <div class="ticket-box"><span>Installation Ticket Number</span><strong id="ticketNumber">—</strong></div>
       <p id="preferenceWarning" class="terms-error" role="alert" hidden>Your installation ticket was created, but your adjustment payment preference could not be saved. Please inform the technician or office staff of your preferred payment option when your service is activated.</p>
+      <div id="referralSaveWarning" class="terms-error" role="alert" hidden>Your installation ticket was created, but your referral has not been confirmed. Retry saving the referral without submitting another application.
+        <button id="retryReferralSave" type="button" class="manual-toggle">Retry saving referral</button>
+      </div>
       <div class="queue-msg"><b>Your request is now lined up for installation.</b><br><br>Please keep your phone available and wait for a <b>call or text from our technician</b>. We cannot guarantee an exact installation date because field schedules depend on current workload, and active repair concerns are prioritized to restore affected clients first.<br><br>Thank you for your patience. Please keep your ticket number for reference.</div>
     </div>
   </section>
@@ -304,6 +318,8 @@
   const RPC_URL=SUPABASE_URL+'/rest/v1/rpc/public_create_installation_ticket_with_terms';
   const ADJUSTMENT_RPC_URL=SUPABASE_URL+'/rest/v1/rpc/public_record_installation_adjustment_choice';
   const BIZ_ENDPOINT=SUPABASE_URL+'/functions/v1/public-biz-permit-installation';
+  const REFERRAL_OPTIONS_URL=SUPABASE_URL+'/rest/v1/rpc/public_installation_referral_options';
+  const REFERRAL_SAVE_URL=SUPABASE_URL+'/rest/v1/rpc/public_record_installation_referral';
   const BIZ_PLAN='Biz Plan ₱1,599/month – up to 200 Mbps';
   const BIZ_MAX_SIZE=10*1024*1024;
   const BIZ_FILE_TYPES=['application/pdf','image/jpeg','image/png','image/webp'];
@@ -319,6 +335,54 @@
   const estimatedActivationDate=$('estimatedActivationDate'),includeProratedNow=$('includeProratedNow');
   const prorationBreakdown=$('prorationBreakdown'),prorationPaymentNote=$('prorationPaymentNote'),preferenceWarning=$('preferenceWarning');
   let current=null,submitting=false,manualMode=false,manualReviewed=null,manualVerified=null;
+  const referralSelect=$('referralSelect'),referralHelp=$('referralHelp'),retryReferralOptions=$('retryReferralOptions');
+  const referralSaveWarning=$('referralSaveWarning'),retryReferralSave=$('retryReferralSave');
+  let pendingReferral=null,referralSaving=false;
+  const REFERRAL_HELP='Select a staff member only if they referred you. You may leave this blank.';
+  async function referralRpc(url,body){
+    const controller=new AbortController();
+    const timer=setTimeout(()=>controller.abort(),12000);
+    try{
+      const response=await fetch(url,{method:'POST',headers:{apikey:SUPABASE_KEY,'Content-Type':'application/json','Accept':'application/json'},body:JSON.stringify(body),signal:controller.signal});
+      if(!response.ok)throw new Error('Referral request not confirmed');
+      return await response.json();
+    }finally{clearTimeout(timer);}
+  }
+  async function loadReferralOptions(){
+    retryReferralOptions.hidden=true;
+    referralHelp.textContent='Loading staff names… You can still apply without a referral.';
+    try{
+      const rows=await referralRpc(REFERRAL_OPTIONS_URL,{});
+      if(!Array.isArray(rows))throw new Error('Invalid referral options');
+      const previous=referralSelect.value;
+      referralSelect.replaceChildren(new Option('None / Not referred',''));
+      for(const row of rows){
+        if(typeof row.display_name==='string'&&/^[0-9a-f]{32}$/.test(row.referral_key)){
+          referralSelect.add(new Option(row.display_name,row.referral_key));
+        }
+      }
+      if(Array.from(referralSelect.options).some(option=>option.value===previous))referralSelect.value=previous;
+      referralHelp.textContent=REFERRAL_HELP;
+    }catch(_){
+      referralHelp.textContent='Staff names are temporarily unavailable. Retry loading the list, or leave this field blank to continue.';
+      retryReferralOptions.hidden=false;
+    }
+  }
+  async function saveSelectedReferral(){
+    if(!pendingReferral||referralSaving)return;
+    referralSaving=true;
+    retryReferralSave.disabled=true;
+    try{
+      const result=await referralRpc(REFERRAL_SAVE_URL,pendingReferral);
+      if(!result||result.ok!==true||result.saved!==true)throw new Error('Referral not confirmed');
+      pendingReferral=null;
+      referralSaveWarning.hidden=true;
+      referralSaveWarning.classList.remove('show');
+    }catch(_){
+      referralSaveWarning.hidden=false;
+      referralSaveWarning.classList.add('show');
+    }finally{referralSaving=false;retryReferralSave.disabled=false;}
+  }
 
   const params=new URLSearchParams(window.location.search);
   if(params.get('name'))clientName.value=params.get('name');
@@ -613,6 +677,7 @@
     if(submitting)return;
     clearStatus();
     if(!validateDetails())return;
+    const selectedReferralKey=referralSelect.value;
     submitting=true;submitBtn.disabled=true;submitBtn.textContent=manualMode?'CHECKING YOUR MANUAL PIN…':'GETTING YOUR GPS LOCATION…';
     setStatus('',manualMode?'Checking your manual Google Maps pin':'Getting your current location',manualMode?'Confirm your exact installation location before submitting.':'Please tap Allow if your browser asks for location permission.');
     try{
@@ -639,6 +704,9 @@
       setStatus('','Submitting your request',current.source==='manual'?'Self-confirmed manual map pin. Creating your installation ticket.':'GPS location captured. Please keep this page open while we create your ticket.');
       const createdRequestId=requestId();
       const result=await createTicket();
+      if(selectedReferralKey){
+        pendingReferral={p_request_id:createdRequestId,p_ticket_no:result.ticket_no,p_referral_key:selectedReferralKey};
+      }
       // Display the confirmed ticket immediately. Optional billing-preference saving
       // must NEVER delay or hide an already-created installation ticket.
       ticketNumber.textContent=result.ticket_no;
@@ -649,6 +717,11 @@
       successContent.classList.add('show');
       try{sessionStorage.removeItem(REQUEST_KEY);}catch(_){ }
       window.scrollTo({top:0,behavior:'smooth'});
+      if(pendingReferral){
+        referralSaveWarning.hidden=false;
+        referralSaveWarning.classList.add('show');
+        saveSelectedReferral();
+      }
       saveAdjustmentChoice(result.ticket_no,createdRequestId).catch(error=>{
         console.warn('Could not record installation adjustment preference:',error);
         preferenceWarning.hidden=false;
@@ -675,6 +748,9 @@
   updateAdvanceAmount();
   businessPermit.addEventListener('change',()=>{if(isBizPlan())showPermitStatus();if(statusEl.classList.contains('err'))clearStatus();});
   submitBtn.addEventListener('click',submit);
+  retryReferralOptions.addEventListener('click',loadReferralOptions);
+  retryReferralSave.addEventListener('click',saveSelectedReferral);
+  loadReferralOptions();
   [termsAccepted,agreementName].forEach(el=>el.addEventListener(el===termsAccepted?'change':'input',()=>{termsError.classList.remove('show');termsError.textContent='';}));
   manualToggle.addEventListener('click',()=>{showManualLocation();clearStatus();manualCoordinates.focus();});
   retryAutoGps.addEventListener('click',useAutomaticGps);
